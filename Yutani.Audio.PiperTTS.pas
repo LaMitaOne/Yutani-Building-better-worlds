@@ -5,18 +5,27 @@ unit Yutani.Audio.PiperTTS;
  *                           with automatic Windows SAPI fallback
  *------------------------------------------------------------------------------
  *  Version: 1.0
+ *  Author : Lara Miriam Tamy Reschke / LamitaOne
  *
  *  Self-contained text-to-speech component for the Yutani avatar project.
  *
- *  Primary engine: local Piper VITS ONNX voices rendered through sherpa-onnx
- *  ('sherpa-onnx-c-api.dll'), loaded dynamically (LoadLibrary/GetProcAddress).
- *  If the DLL or the .onnx model files are missing, the unit automatically
- *  falls back to the Windows SAPI voice (ISpVoice via raw COM calls against
- *  ole32.dll - no ComObj/VCL needed), so the avatar always makes sound.
+ *  Primary engine: local Piper VITS ONNX voices rendered through the
+ *  ultralight FreePascal bridge DLL 'sherpa_tts_bridge.dll' (compiled
+ *  from the original FPC unit sherpa_onnx.pas), which lives in the
+ *  'sherpa\' subfolder next to sherpa-onnx-c-api.dll and onnxruntime.dll.
+ *  This unit talks to the bridge through five flat C functions - no
+ *  sherpa_onnx.pas needed on the Delphi side. All bridge imports are
+ *  declared 'delayed', so the EXE starts even when the DLL is missing;
+ *  EnsureModuleLoaded registers the 'sherpa\' subfolder (SetDllDirectoryW)
+ *  and probes availability BEFORE the first call. If the bridge, the
+ *  sherpa runtime DLLs or the .onnx model files are missing, the unit
+ *  automatically falls back to the Windows SAPI voice (ISpVoice via raw
+ *  COM calls against ole32.dll - no ComObj/VCL needed), so the avatar
+ *  always makes sound.
  *
  *  Playback path (sherpa/Piper mode):
  *    - Speak() enqueues text; a worker thread calls
- *      SherpaOnnxOfflineTtsGenerate() and appends the float32 samples to a
+ *      SherpaBridge_Generate() and appends the float32 samples to a
  *      locked playback buffer.
  *    - A custom ma_data_source (see TYutaniTtsDataSource) feeds one permanent
  *      ma_sound created through MiniAudio4Delphi. The MiniAudio mixing thread
@@ -56,222 +65,85 @@ unit Yutani.Audio.PiperTTS;
 interface
 
 uses
-  System.SysUtils, System.Classes, Winapi.Windows,
-  MiniAudio4Delphi;
+  System.SysUtils, System.Classes, Winapi.Windows, MiniAudio4Delphi;
 
 const
+  { Ultralight FreePascal bridge DLL (compiled from the original FPC
+    sherpa_onnx.pas); lives in the 'sherpa\' subfolder next to
+    sherpa-onnx-c-api.dll and onnxruntime.dll. }
+  SHERPA_BRIDGE_DLL = 'sherpa_tts_bridge.dll';
+
+  { Dependencies of the bridge - only used for the setup diagnosis. }
   SHERPA_LIB = 'sherpa-onnx-c-api.dll';
 
   // ---- miniaudio constants (see miniaudio.h) ----
-  MA_FORMAT_F32             = 5;    // ma_format_f32
-  MA_FORMAT_S16             = 2;    // ma_format_s16
-  MA_SUCCESS                = 0;
-  MA_INVALID_OPERATION      = -3;
-  MA_AT_END                 = -17;
-  MA_BUSY                   = -19;
-  MA_NOT_IMPLEMENTED        = -29;
-  MA_DEVICE_TYPE_CAPTURE    = 2;    // ma_device_type_capture
+  MA_FORMAT_F32 = 5;    // ma_format_f32
+  MA_FORMAT_S16 = 2;    // ma_format_s16
+  MA_SUCCESS = 0;
+  MA_INVALID_OPERATION = -3;
+  MA_AT_END = -17;
+  MA_BUSY = -19;
+  MA_NOT_IMPLEMENTED = -29;
+  MA_DEVICE_TYPE_CAPTURE = 2;    // ma_device_type_capture
 
   // ---- SAPI constants (see sapi.idl) ----
-  SPF_ASYNC                 = $0001;
-  SPF_PURGEBEFORESPEAK      = $0002;
-  SPRS_IS_SPEAKING          = $0002;  // SPVOICESTATUS.dwRunningState bit
-
-  // ---- sherpa-onnx struct sizes on Win64 (see sherpa-onnx c-api.h).
-  // Compile-time checks below verify our Delphi records match; older DLLs
-  // simply read less than we pass (caller struct may be larger than callee's).
-  SHERPA_VITS_CONFIG_SIZE        = 56;
-  SHERPA_MATCHA_CONFIG_SIZE      = 56;
-  SHERPA_KOKORO_CONFIG_SIZE      = 64;
-  SHERPA_KITTEN_CONFIG_SIZE      = 48;
-  SHERPA_ZIPVOICE_CONFIG_SIZE    = 64;
-  SHERPA_POCKET_CONFIG_SIZE      = 64;
-  SHERPA_SUPERTONIC_CONFIG_SIZE  = 56;
-  SHERPA_MODEL_CONFIG_SIZE       = 424;
-  SHERPA_OFFLINE_TTS_CONFIG_SIZE = 456;
-  SHERPA_GENERATED_AUDIO_SIZE    = 16;
+  SPF_ASYNC = $0001;
+  SPF_PURGEBEFORESPEAK = $0002;
+  SPRS_IS_SPEAKING = $0002;  // SPVOICESTATUS.dwRunningState bit
 
   // Win64 size of ma_data_source_vtable / ma_data_source_base (miniaudio.h)
-  MA_DATA_SOURCE_VTABLE_SIZE     = 56;
-  MA_DATA_SOURCE_BASE_SIZE       = 72;
+  MA_DATA_SOURCE_VTABLE_SIZE = 56;
+  MA_DATA_SOURCE_BASE_SIZE = 72;
 
   // Default Piper voice parameters (sherpa-onnx piper examples)
-  PIPER_DEFAULT_NOISE_SCALE      = 0.667;
-  PIPER_DEFAULT_NOISE_SCALE_W    = 0.8;
-  PIPER_DEFAULT_LENGTH_SCALE     = 1.0;
-  PIPER_DEFAULT_NUM_THREADS      = 2;
-  PIPER_DEFAULT_MAX_SENTENCES    = 1;
-  PIPER_DEFAULT_SILENCE_SCALE    = 0.2;
+  PIPER_DEFAULT_NOISE_SCALE = 0.667;
+  PIPER_DEFAULT_NOISE_SCALE_W = 0.8;
+  PIPER_DEFAULT_LENGTH_SCALE = 1.0;
+  PIPER_DEFAULT_NUM_THREADS = 1;
+  PIPER_DEFAULT_MAX_SENTENCES = 1;
+  PIPER_DEFAULT_SILENCE_SCALE = 0.2;
+
+{##############################################################################}
+{# FPC bridge DLL imports (flat C API, cdecl, Win64)                          #}
+{#                                                                            #}
+{# Ultralight FreePascal bridge 'sherpa_tts_bridge.dll', compiled from the    #}
+{# original FPC unit sherpa_onnx.pas. The bridge owns all sherpa-onnx C       #}
+{# records and the TTS object internally - this unit needs NO sherpa_onnx.pas #}
+{# on the Delphi side. All imports are 'delayed': the EXE starts even when    #}
+{# the bridge is not installed; the error surfaces at the first call and is   #}
+{# caught by the SAPI fallback.                                               #}
+{#                                                                            #}
+{# Contract: Init returns the model sample rate (> 0) on success; Generate    #}
+{# returns <> 0 on success and hands out DLL-owned sample memory which the    #}
+{# caller MUST release with SherpaBridge_FreeSamples.                         #}
+{##############################################################################}
+
+function SherpaBridge_Version: PAnsiChar; cdecl; external SHERPA_BRIDGE_DLL delayed;
+function SherpaBridge_Init(ModelPath, TokensPath, DataDir, LexiconPath, DictDir: PAnsiChar;
+  NoiseScale, NoiseScaleW, LengthScale, SilenceScale: Single;
+  NumThreads, MaxNumSentences, Debug: Integer): Integer; cdecl; external SHERPA_BRIDGE_DLL delayed;
+function SherpaBridge_Generate(Text: PAnsiChar; SpeakerId: Integer; Speed: Single;
+  out OutSamples: PSingle; out OutNumSamples: Integer; out OutSampleRate: Integer): Integer; cdecl; external SHERPA_BRIDGE_DLL delayed;
+procedure SherpaBridge_FreeSamples(Samples: PSingle); cdecl; external SHERPA_BRIDGE_DLL delayed;
+procedure SherpaBridge_Shutdown; cdecl; external SHERPA_BRIDGE_DLL delayed;
 
 type
-  // ============================================================================
-  // Sherpa-ONNX Offline TTS C API bindings (Win64 layout, cdecl)
-  // Field order and types follow sherpa-onnx/c-api/c-api.h exactly.
-  // NOTE: records use DEFAULT (natural) alignment - do NOT pack them.
-  // ============================================================================
-
-  SherpaOnnxOfflineTtsVitsModelConfig = record
-    model: PAnsiChar;         // path to the VITS .onnx file
-    lexicon: PAnsiChar;       // path to lexicon.txt (optional with espeak data)
-    tokens: PAnsiChar;        // path to tokens.txt
-    data_dir: PAnsiChar;      // path to espeak-ng-data directory
-    noise_scale: Single;      // VITS noise scale (Piper default 0.667)
-    noise_scale_w: Single;    // VITS duration noise scale (Piper default 0.8)
-    length_scale: Single;     // speech rate: < 1 slower, > 1 faster
-    dict_dir: PAnsiChar;      // legacy field, kept for ABI compatibility
-  end;
-
-  SherpaOnnxOfflineTtsMatchaModelConfig = record
-    acoustic_model: PAnsiChar;
-    vocoder: PAnsiChar;
-    lexicon: PAnsiChar;
-    tokens: PAnsiChar;
-    data_dir: PAnsiChar;
-    noise_scale: Single;
-    length_scale: Single;
-    dict_dir: PAnsiChar;
-  end;
-
-  SherpaOnnxOfflineTtsKokoroModelConfig = record
-    model: PAnsiChar;
-    voices: PAnsiChar;
-    tokens: PAnsiChar;
-    data_dir: PAnsiChar;
-    length_scale: Single;
-    dict_dir: PAnsiChar;
-    lexicon: PAnsiChar;
-    lang: PAnsiChar;
-  end;
-
-  SherpaOnnxOfflineTtsKittenModelConfig = record
-    model: PAnsiChar;
-    voices: PAnsiChar;
-    tokens: PAnsiChar;
-    data_dir: PAnsiChar;
-    length_scale: Single;
-    lexicon: PAnsiChar;
-  end;
-
-  SherpaOnnxOfflineTtsZipvoiceModelConfig = record
-    tokens: PAnsiChar;
-    encoder: PAnsiChar;
-    decoder: PAnsiChar;
-    vocoder: PAnsiChar;
-    data_dir: PAnsiChar;
-    lexicon: PAnsiChar;
-    feat_scale: Single;
-    t_shift: Single;
-    target_rms: Single;
-    guidance_scale: Single;
-  end;
-
-  SherpaOnnxOfflineTtsPocketModelConfig = record
-    lm_flow: PAnsiChar;
-    lm_main: PAnsiChar;
-    encoder: PAnsiChar;
-    decoder: PAnsiChar;
-    text_conditioner: PAnsiChar;
-    vocab_json: PAnsiChar;
-    token_scores_json: PAnsiChar;
-    voice_embedding_cache_capacity: Integer;
-  end;
-
-  SherpaOnnxOfflineTtsSupertonicModelConfig = record
-    duration_predictor: PAnsiChar;
-    text_encoder: PAnsiChar;
-    vector_estimator: PAnsiChar;
-    vocoder: PAnsiChar;
-    tts_json: PAnsiChar;
-    unicode_indexer: PAnsiChar;
-    voice_style: PAnsiChar;
-  end;
-
-  SherpaOnnxOfflineTtsModelConfig = record
-    vits: SherpaOnnxOfflineTtsVitsModelConfig;
-    num_threads: Integer;     // backend threads
-    debug: Integer;           // 1 = print debug output
-    provider: PAnsiChar;      // 'cpu' or 'cuda'
-    matcha: SherpaOnnxOfflineTtsMatchaModelConfig;
-    kokoro: SherpaOnnxOfflineTtsKokoroModelConfig;
-    kitten: SherpaOnnxOfflineTtsKittenModelConfig;
-    zipvoice: SherpaOnnxOfflineTtsZipvoiceModelConfig;
-    pocket: SherpaOnnxOfflineTtsPocketModelConfig;
-    supertonic: SherpaOnnxOfflineTtsSupertonicModelConfig;
-  end;
-
-  PSherpaOnnxOfflineTtsConfig = ^SherpaOnnxOfflineTtsConfig;
-  SherpaOnnxOfflineTtsConfig = record
-    model: SherpaOnnxOfflineTtsModelConfig;
-    rule_fsts: PAnsiChar;       // optional comma-separated rule FST list
-    max_num_sentences: Integer; // sentences per chunk (Piper: 1)
-    rule_fars: PAnsiChar;       // optional FAR archives for text normalization
-    silence_scale: Single;      // silence between sentences
-  end;
-
-  PSherpaOnnxGeneratedAudio = ^SherpaOnnxGeneratedAudio;
-  SherpaOnnxGeneratedAudio = record
-    samples: PSingle;         // mono float32 samples in [-1, 1]
-    n: Integer;               // number of samples
-    sample_rate: Integer;     // output sample rate (e.g. 22050 for Piper)
-  end;
-
-  // ---- sherpa-onnx entry point types (cdecl) ----
-  TSherpaCreateOfflineTtsProc = function(
-    const config: PSherpaOnnxOfflineTtsConfig): Pointer; cdecl;
-  TSherpaDestroyOfflineTtsProc = procedure(tts: Pointer); cdecl;
-  TSherpaOfflineTtsSampleRateProc = function(tts: Pointer): Integer; cdecl;
-  TSherpaOfflineTtsGenerateProc = function(tts: Pointer; text: PAnsiChar;
-    sid: Integer; speed: Single): PSherpaOnnxGeneratedAudio; cdecl;
-  PSherpaOnnxGenerationConfig = ^SherpaOnnxGenerationConfig;
-  SherpaOnnxGenerationConfig = record
-    silence_scale: Single;
-    speed: Single;
-    sid: Integer;
-    reference_audio: PSingle;
-    reference_audio_len: Integer;
-    reference_sample_rate: Integer;
-    reference_text: PAnsiChar;
-    num_steps: Integer;
-    extra: PAnsiChar;
-    phoneme_codepoints: PInteger;
-    phoneme_codepoints_lens: PInteger;
-    phoneme_codepoints_num_sentences: Integer;
-    tokens: PPAnsiChar;
-    tokens_lens: PInteger;
-    tokens_num_sentences: Integer;
-  end;
-
-
-  TSherpaOfflineTtsGenerateWithConfigProc = function(tts: Pointer; text: PAnsiChar;
-    const config: PSherpaOnnxGenerationConfig; callback: Pointer;
-    arg: Pointer): PSherpaOnnxGeneratedAudio; cdecl;
-
-
-  TSherpaDestroyOfflineTtsAudioProc = procedure(
-    audio: PSherpaOnnxGeneratedAudio); cdecl;
-  { Optional export since sherpa-onnx v1.9.x: returns the library's own
-    version string (PAnsiChar, owned by the DLL - never freed by us). Used
-    purely for diagnostics, so a missing export is not an error. }
-  TSherpaGetVersionStrProc = function: PAnsiChar; cdecl;
-
   // ============================================================================
   // miniaudio custom data source bindings (Win64 layout of
   // ma_data_source_vtable / ma_data_source_base, see miniaudio.h)
   // ============================================================================
 
-  TMaDataSourceReadProc = function(pDataSource: Pointer; pFramesOut: Pointer;
-    frameCount: UInt64; pFramesRead: PUInt64): Integer; cdecl;
-  TMaDataSourceSeekProc = function(pDataSource: Pointer;
-    frameIndex: UInt64): Integer; cdecl;
-  TMaDataSourceGetDataFormatProc = function(pDataSource: Pointer;
-    pFormat: PCardinal; pChannels: PCardinal; pSampleRate: PCardinal;
-    pChannelMap: Pointer; channelMapCap: NativeUInt): Integer; cdecl;
-  TMaDataSourceGetCursorProc = function(pDataSource: Pointer;
-    pCursor: PUInt64): Integer; cdecl;
-  TMaDataSourceGetLengthProc = function(pDataSource: Pointer;
-    pLength: PUInt64): Integer; cdecl;
-  TMaDataSourceSetLoopingProc = function(pDataSource: Pointer;
-    isLooping: Integer): Integer; cdecl;
+  TMaDataSourceReadProc = function(pDataSource: Pointer; pFramesOut: Pointer; frameCount: UInt64; pFramesRead: PUInt64): Integer; cdecl;
+
+  TMaDataSourceSeekProc = function(pDataSource: Pointer; frameIndex: UInt64): Integer; cdecl;
+
+  TMaDataSourceGetDataFormatProc = function(pDataSource: Pointer; pFormat: PCardinal; pChannels: PCardinal; pSampleRate: PCardinal; pChannelMap: Pointer; channelMapCap: NativeUInt): Integer; cdecl;
+
+  TMaDataSourceGetCursorProc = function(pDataSource: Pointer; pCursor: PUInt64): Integer; cdecl;
+
+  TMaDataSourceGetLengthProc = function(pDataSource: Pointer; pLength: PUInt64): Integer; cdecl;
+
+  TMaDataSourceSetLoopingProc = function(pDataSource: Pointer; isLooping: Integer): Integer; cdecl;
 
   TMaDataSourceVtable = record
     onRead: TMaDataSourceReadProc;
@@ -299,6 +171,7 @@ type
   // The data source object we hand to ma_sound_init_from_data_source.
   // Base MUST be the first field; Owner is our private app data.
   PYutaniTtsDataSource = ^TYutaniTtsDataSource;
+
   TYutaniTtsDataSource = record
     Base: TMaDataSourceBase;
     Owner: Pointer;                // TYutaniPiperTTS instance
@@ -309,9 +182,10 @@ type
   // ============================================================================
 
   TPiperNotifyEvent = procedure(Sender: TObject) of object;
+
   TPiperTextEvent = procedure(Sender: TObject; const AText: string) of object;
-  TPiperMessageEvent = procedure(Sender: TObject;
-    const AMsg: string) of object;
+
+  TPiperMessageEvent = procedure(Sender: TObject; const AMsg: string) of object;
 
   TTtsEngineKind = (tekUninitialized, tekSherpaPiper, tekSapi);
 
@@ -321,29 +195,25 @@ type
   TYutaniPiperTTS = class(TObject)
   private
     // ---- class-level sherpa DLL management (shared by all instances) ----
-    class var FModule: THandle;
-    class var FModuleLoaded: Boolean;
-    class var FModuleStatus: string;
-    { Version reported by the loaded DLL (SherpaOnnxGetVersionStr) or
-      'unknown (GetVersionStr not exported)' - diagnostics only. }
-    class var FLibraryVersion: string;
-    class var FModuleLock: TRTLCriticalSection;
-
-    // resolved sherpa entry points - protected so the worker thread class
-    // (same unit) can call them directly
-    class var _SherpaCreateOfflineTts: TSherpaCreateOfflineTtsProc;
-    class var _SherpaDestroyOfflineTts: TSherpaDestroyOfflineTtsProc;
-    class var _SherpaOfflineTtsSampleRate: TSherpaOfflineTtsSampleRateProc; // optional export
-    class var _SherpaOfflineTtsGenerate: TSherpaOfflineTtsGenerateProc;
-    class var _SherpaOfflineTtsGenerateWithConfig: TSherpaOfflineTtsGenerateWithConfigProc;
-    class var _SherpaDestroyOfflineTtsAudio: TSherpaDestroyOfflineTtsAudioProc;
-    class var _SherpaGetVersionStr: TSherpaGetVersionStrProc; // optional export
+    class var
+      FModule: THandle;
+    class var
+      FModuleLoaded: Boolean;
+    class var
+      FModuleStatus: string;
+    { Version reported by the loaded bridge DLL (SherpaBridge_Version) or
+      'unknown (...)' when the call fails - diagnostics only. }
+    class var
+      FLibraryVersion: string;
+    class var
+      FModuleLock: TRTLCriticalSection;
 
     class constructor ClassCreate;
     class destructor ClassDestroy;
     class procedure EnsureModuleLoaded; static;
   private
-    FTts: Pointer;                    // sherpa-onnx offline tts handle
+    { No FTts object here: the TTS handle lives INSIDE the FPC bridge DLL
+      (created by SherpaBridge_Init, released by SherpaBridge_Shutdown). }
     FEngineKind: TTtsEngineKind;
     FEngine: ma_engine;               // MiniAudio engine (not owned)
     FSound: ma_sound;                 // permanent voice sound (allocated)
@@ -402,8 +272,7 @@ type
     // called by the worker thread (implementation section)
     procedure WorkerFireStart(const AText: string);
     procedure WorkerFireEnd(const AText: string);
-    procedure WorkerAppendSamples(const ASamples: PSingle; ACount: Integer;
-      ASampleRate: Integer);
+    procedure WorkerAppendSamples(const ASamples: PSingle; ACount: Integer; ASampleRate: Integer);
     procedure WorkerClearBuffer;
     function WorkerDrained: Boolean;
     procedure WorkerSetSpeaking(AValue: Boolean);
@@ -414,7 +283,6 @@ type
     property Wakeup: THandle read FWakeup;
     property QueueLock: TRTLCriticalSection read FQueueLock;
     property Queue: TStringList read FQueue;
-    property TtsHandle: Pointer read FTts;
     property Speaking: Boolean read FSpeaking write FSpeaking;
     property Amplitude: Single read FAmplitude write FAmplitude;
   public
@@ -442,8 +310,7 @@ type
       files are missing (or creation fails), the instance switches to the
       SAPI fallback, fires OnFallback and returns False - Speak() works
       immediately either way. }
-    function SetupPiperVoice(const AModelPath, ATokensPath, AEspeakDataDir: string;
-      const ALexiconPath: string = ''; const ADictDir: string = ''): Boolean;
+    function SetupPiperVoice(const AModelPath, ATokensPath, AEspeakDataDir: string; const ALexiconPath: string = ''; const ADictDir: string = ''): Boolean;
 
     { Connects the MiniAudio engine and starts the permanent voice sound.
       Call from the thread that owns the engine, AFTER SetupPiperVoice.
@@ -498,16 +365,15 @@ type
     property OnError: TPiperMessageEvent read FOnError write FOnError;
   end;
 
-{ True if 'sherpa-onnx-c-api.dll' is loadable with the required TTS exports. }
+{ True if the FPC bridge DLL 'sherpa_tts_bridge.dll' is loadable (from the
+  EXE folder or the 'sherpa\' subfolder). }
 function SherpaTtsLibraryAvailable: Boolean;
 
 { Human readable reason when SherpaTtsLibraryAvailable is False ('' if fine). }
 function SherpaTtsLibraryStatus: string;
 
-{ Version string the loaded DLL reports via SherpaOnnxGetVersionStr (or
-  'unknown (GetVersionStr not exported)' for older DLLs / when no DLL
-  loaded). Diagnostics: the C-API struct layout the DLL expects is tied
-  to this version. }
+{ Version string the loaded bridge DLL reports via SherpaBridge_Version
+  (or 'unknown ...' when no bridge DLL is loaded / the call fails). }
 function SherpaTtsLibraryVersion: string;
 
 implementation
@@ -521,25 +387,25 @@ uses
 
 const
   COINIT_APARTMENTTHREADED = $2;
-  CLSCTX_INPROC_SERVER     = $1;
+  CLSCTX_INPROC_SERVER = $1;
   // IID / CLSID from sapi.idl
-  IID_ISpVoice: TGUID     = '{6C44DF74-72B9-4992-A1EC-EF996E0422D4}';
-  CLSID_SpVoice: TGUID    = '{96749377-3391-11D2-9EE3-00C04F797396}';
+  IID_ISpVoice: TGUID = '{6C44DF74-72B9-4992-A1EC-EF996E0422D4}';
+  CLSID_SpVoice: TGUID = '{96749377-3391-11D2-9EE3-00C04F797396}';
 
 type
   // ---- SAPI procedure types (COM / stdcall). First parameter is the
   // interface pointer (thiscall-like 'this'), named pThis because 'Self'
   // is reserved in Delphi method scope.
-  TSapiSpeakProc = function(pThis: Pointer; pwcs: PWideChar;
-    flags: Cardinal; number: PCardinal): HResult; stdcall;
-  TSapiGetStatusProc = function(pThis: Pointer; status: Pointer;
-    bookmark: PPWideChar): HResult; stdcall;
-  TSapiSetRateProc = function(pThis: Pointer;
-    adjust: Integer): HResult; stdcall;
-  TSapiSetVolumeProc = function(pThis: Pointer;
-    volume: Word): HResult; stdcall;
-  TSapiWaitProc = function(pThis: Pointer;
-    msTimeout: Cardinal): HResult; stdcall;
+  TSapiSpeakProc = function(pThis: Pointer; pwcs: PWideChar; flags: Cardinal; number: PCardinal): HResult; stdcall;
+
+  TSapiGetStatusProc = function(pThis: Pointer; status: Pointer; bookmark: PPWideChar): HResult; stdcall;
+
+  TSapiSetRateProc = function(pThis: Pointer; adjust: Integer): HResult; stdcall;
+
+  TSapiSetVolumeProc = function(pThis: Pointer; volume: Word): HResult; stdcall;
+
+  TSapiWaitProc = function(pThis: Pointer; msTimeout: Cardinal): HResult; stdcall;
+
   TSapiReleaseProc = function(pThis: Pointer): Integer; stdcall;
 
   // SPVOICESTATUS (sapi.idl, natural alignment on Win64 -> 64 bytes)
@@ -597,21 +463,22 @@ type
     GetVolume: Pointer;
     WaitUntilDone: TSapiWaitProc;
   end;
+
   PSapiVoiceVtable = ^TSapiVoiceVtable;
 
   PSapiVoice = ^TSapiVoice;
+
   TSapiVoice = record
     lpVtbl: PSapiVoiceVtable;
   end;
 
 { ole32 / kernel32 imports for raw COM. Declared here (not via Winapi.Windows)
   so the unit also compiles with older Delphi versions that lack them. }
-function CoInitializeEx(pvReserved: Pointer; coInit: Cardinal): HResult; stdcall;
-  external 'ole32.dll' name 'CoInitializeEx';
+function CoInitializeEx(pvReserved: Pointer; coInit: Cardinal): HResult; stdcall; external 'ole32.dll' name 'CoInitializeEx';
+
 procedure CoUninitialize; stdcall; external 'ole32.dll' name 'CoUninitialize';
-function CoCreateInstance(clsid: PGUID; unkOuter: Pointer;
-  dwClsContext: Cardinal; iid: PGUID; out pv): HResult; stdcall;
-  external 'ole32.dll' name 'CoCreateInstance';
+
+function CoCreateInstance(clsid: PGUID; unkOuter: Pointer; dwClsContext: Cardinal; iid: PGUID; out pv): HResult; stdcall; external 'ole32.dll' name 'CoCreateInstance';
 
 {##############################################################################}
 {# Worker thread                                                              #}
@@ -675,8 +542,7 @@ begin
   end;
 
   Unk := nil;
-  HR := CoCreateInstance(@CLSID_SpVoice, nil, CLSCTX_INPROC_SERVER,
-    @IID_ISpVoice, Unk);
+  HR := CoCreateInstance(@CLSID_SpVoice, nil, CLSCTX_INPROC_SERVER, @IID_ISpVoice, Unk);
   if Failed(HR) or (Unk = nil) then
     raise Exception.CreateFmt('CoCreateInstance(SpVoice) failed: 0x%.8x', [Cardinal(HR)]);
 
@@ -701,8 +567,7 @@ var
 begin
   Voice := EnsureSapiVoice;
 
-  HR := Voice^.lpVtbl^.Speak(Voice, PWideChar(AText),
-    SPF_ASYNC or SPF_PURGEBEFORESPEAK, nil);
+  HR := Voice^.lpVtbl^.Speak(Voice, PWideChar(AText), SPF_ASYNC or SPF_PURGEBEFORESPEAK, nil);
   if Failed(HR) then
     raise Exception.CreateFmt('ISpVoice::Speak failed: 0x%.8x', [Cardinal(HR)]);
 
@@ -738,17 +603,19 @@ end;
 
 procedure TYutaniTtsWorkerThread.SpeakViaSherpa(const AText: string);
 var
-  Utf8: RawByteString;
-  Audio: PSherpaOnnxGeneratedAudio;
+  Utf8: AnsiString;
   Cleaned: string;
   StartEpoch, CurEpoch: Integer;
   OldDir, VoiceDir: string;
-  GenCfg: SherpaOnnxGenerationConfig;
+  SamplesPtr: PSingle;
+  NumSamples, OutRate, GenResult: Integer;
+  GenerateFailed: Boolean;
+  RaiseGeneratedFailure: Boolean;
 begin
   { Typographic characters are poison for espeak-ng inside sherpa-onnx:
     en dash, em dash, German low/high quotes, curly apostrophe and ellipsis
-    frequently make the tokenizer bail out and the generate call return
-    nil. Normalize to plain ASCII BEFORE the text reaches the C API. }
+    frequently make the tokenizer bail out and the generate call fail.
+    Normalize to plain ASCII BEFORE the text reaches the C API. }
   Cleaned := AText;
   Cleaned := StringReplace(Cleaned, #$2013, '-', [rfReplaceAll]);  // EN DASH
   Cleaned := StringReplace(Cleaned, #$2014, '-', [rfReplaceAll]);  // EM DASH
@@ -758,50 +625,72 @@ begin
   Cleaned := StringReplace(Cleaned, #$2019, #$27, [rfReplaceAll]); // RIGHT SINGLE QUOTE
   Cleaned := StringReplace(Cleaned, #$2026, '...', [rfReplaceAll]); // HORIZONTAL ELLIPSIS
 
-  Utf8 := UTF8Encode(Cleaned);
+  Utf8 := AnsiString(UTF8Encode(Cleaned));
   OldDir := GetCurrentDir;
   VoiceDir := ExtractFileDir(FOwner.FModelPath);
   if DirectoryExists(VoiceDir) then
     SetCurrentDir(VoiceDir);
+  SamplesPtr := nil;
+  NumSamples := 0;
+  OutRate := 0;
+  GenerateFailed := False;
+  RaiseGeneratedFailure := False;
   try
-    if Assigned(TYutaniPiperTTS._SherpaOfflineTtsGenerateWithConfig) then
+    { Bridge call: returns <> 0 on success and hands out DLL-owned float32
+      samples (freed below via SherpaBridge_FreeSamples). SpeakerId/Speed
+      map to the FSpeakerId / FSpeed properties; the silence scale was
+      already fixed at Init time. Any exception (DLL trouble, ORT loader
+      hiccup) is caught and routed to SAPI - the avatar must stay audible. }
+    try
+      GenResult := SherpaBridge_Generate(PAnsiChar(Utf8), FOwner.FSpeakerId,
+        FOwner.FSpeed, SamplesPtr, NumSamples, OutRate);
+    except
+      on E: Exception do
+      begin
+        FOwner.DoFallback('sherpa bridge generate raised (' + E.Message + ') - falling back to Windows SAPI');
+        GenerateFailed := True;
+        RaiseGeneratedFailure := True; // route to SAPI below (avatar must stay audible)
+      end;
+    end;
+
+    if (not GenerateFailed) and ((GenResult = 0) or (SamplesPtr = nil) or (NumSamples <= 0)) then
     begin
-      FillChar(GenCfg, SizeOf(GenCfg), 0);
-      GenCfg.silence_scale := 0.2;
-      GenCfg.speed := FOwner.FSpeed;
-      GenCfg.sid := FOwner.FSpeakerId;
-      GenCfg.reference_text := PAnsiChar('');
-      GenCfg.num_steps := 5;
-      GenCfg.extra := PAnsiChar('');
-      Audio := TYutaniPiperTTS._SherpaOfflineTtsGenerateWithConfig(FOwner.FTts,
-        PAnsiChar(Utf8), @GenCfg, nil, nil);
-    end
-    else
-      Audio := TYutaniPiperTTS._SherpaOfflineTtsGenerate(FOwner.FTts,
-        PAnsiChar(Utf8), FOwner.FSpeakerId, FOwner.FSpeed);
+      // explicit bridge failure - report, no crash, no sound from this path
+      FOwner.DoError(Format('SherpaBridge_Generate failed (result %d, %d samples).', [GenResult, NumSamples]));
+      GenerateFailed := True; // skip the sample path, keep the drain loop
+    end;
+
+    if (not GenerateFailed) and (SamplesPtr <> nil) and (NumSamples > 0) then
+      FOwner.WorkerAppendSamples(SamplesPtr, NumSamples, OutRate);
   finally
+    // ALWAYS release the DLL-owned sample buffer, success or failure
+    if SamplesPtr <> nil then
+    begin
+      try
+        SherpaBridge_FreeSamples(SamplesPtr);
+      except
+        // bridge DLL vanished - nothing we can free then
+      end;
+    end;
     SetCurrentDir(OldDir);
   end;
 
-  if Audio = nil then
+  if GenerateFailed then
   begin
-    { NOT a silent abort: a nil-generate (ORT loader hiccup, thread
-      trouble, model quirk) must still make the avatar AUDIBLE - log the
-      reason and hand the utterance to Windows SAPI right away. The
-      generated-sample path below is skipped entirely (SAPI renders its
-      own audio), the wait loop keeps the anti-echo / drain semantics. }
-    FOwner.DoFallback('SherpaOnnxOfflineTtsGenerate returned nil - falling back to Windows SAPI');
-    SpeakViaSapi(Cleaned);
+    { An EXCEPTION from the bridge call means the sherpa path is broken
+      (DLL vanished, ORT crash) - hand the utterance to Windows SAPI so
+      the avatar stays audible. A mere error RESULT (reported via DoError
+      above) keeps the old semantics: no sound from this path, but the
+      engine stays alive for the next utterance. }
+    if RaiseGeneratedFailure then
+    begin
+      SpeakViaSapi(Cleaned);
+      Exit;
+    end;
     Exit;
   end;
 
   StartEpoch := FOwner.FCancelEpoch;
-  try
-    if (Audio^.samples <> nil) and (Audio^.n > 0) then
-      FOwner.WorkerAppendSamples(Audio^.samples, Audio^.n, Audio^.sample_rate);
-  finally
-    TYutaniPiperTTS._SherpaDestroyOfflineTtsAudio(Audio);
-  end;
 
   // Wait until the mixer has drained the playback buffer.
   while (not FOwner.FShutdown) do
@@ -817,7 +706,6 @@ begin
     Sleep(15);
   end;
 end;
-
 
 procedure TYutaniTtsWorkerThread.Execute;
 var
@@ -878,11 +766,12 @@ end;
 
 class destructor TYutaniPiperTTS.ClassDestroy;
 begin
-  if FModule <> 0 then
-  begin
-    FreeLibrary(FModule);
-    FModule := 0;
-  end;
+  // The probe handle from EnsureModuleLoaded is intentionally NOT freed:
+  // our delayed bridge imports resolve against this loaded module;
+  // unloading it here would pull the DLL out from under the bridge.
+  // Instances release their bridge TTS via SherpaBridge_Shutdown in
+  // their own destructor. Windows frees the module at process exit.
+  FModule := 0;
   FModuleLoaded := False;
   DeleteCriticalSection(FModuleLock);
 end;
@@ -890,11 +779,13 @@ end;
 class procedure TYutaniPiperTTS.EnsureModuleLoaded;
 var
   OldMode: Cardinal;
-  HasGeneratedAudioExport: Boolean;
+  Probe: THandle;
+  BridgeInExe, BridgeInSub: Boolean;
   SherpaInExe, SherpaInSub, OnnxRtInExe, OnnxRtInSub: Boolean;
 
   { "EXE folder", "sherpa\ subfolder", "both" or "missing" for the
     diagnosis text above. }
+
   function DllLocationText(AInExe, AInSub: Boolean): string;
   begin
     if AInExe and AInSub then
@@ -915,89 +806,71 @@ begin
     if FModuleLoaded then
       Exit;
 
-    // Search order: application directory, then the 'sherpa\' subfolder.
-    // SetDllDirectoryW also lets Windows resolve the runtime DLLs that
-    // sherpa-onnx-c-api.dll depends on (onnxruntime.dll etc.).
-    // Pre-flight diagnosis: report WHERE the sherpa DLL and onnxruntime.dll
-    // actually sit (EXE folder / sherpa subfolder / nowhere), because
-    // "DLL not found" alone hides the common case of onnxruntime.dll sitting
-    // in sherpa\ while sherpa-onnx-c-api.dll sits in the EXE folder (or vice
-    // versa) - Windows only resolves dependencies through ONE of those
-    // search paths per LoadLibrary call.
-    SherpaInExe := FileExists(IncludeTrailingPathDelimiter(
-      ExtractFilePath(ParamStr(0))) + SHERPA_LIB);
-    SherpaInSub := FileExists(IncludeTrailingPathDelimiter(
-      ExtractFilePath(ParamStr(0))) + 'sherpa\' + SHERPA_LIB);
-    OnnxRtInExe := FileExists(IncludeTrailingPathDelimiter(
-      ExtractFilePath(ParamStr(0))) + 'onnxruntime.dll');
-    OnnxRtInSub := FileExists(IncludeTrailingPathDelimiter(
-      ExtractFilePath(ParamStr(0))) + 'sherpa\onnxruntime.dll');
+    // Our five bridge functions are 'delayed' imports: the OS loader
+    // resolves 'sherpa_tts_bridge.dll' on the FIRST call. So before
+    // anything sherpa-ish happens we put the 'sherpa\' subfolder into
+    // the DLL search path. SetDllDirectoryW also lets Windows resolve
+    // the DLLs the bridge itself depends on (sherpa-onnx-c-api.dll,
+    // onnxruntime.dll - they must sit NEXT TO the bridge in sherpa\).
+    //
+    // IMPORTANT: the directory stays registered for the process lifetime.
+    // SetDllDirectoryW REPLACES the previous entry, so we register the
+    // sherpa subfolder once and NEVER reset it to nil afterwards - the
+    // delayed import resolver may run at any later time (first Speak).
+    //
+    // Availability probe: a plain LoadLibraryA of the BRIDGE. It only
+    // ANSWERS "is the DLL there (with its dependency chain)"; the real
+    // binding happens through the delayed loader when SherpaBridge_Init
+    // first calls into the DLL, re-using the same search path we set
+    // here. Loading the bridge also pulls in sherpa-onnx-c-api.dll +
+    // onnxruntime.dll through the bridge's static imports - so a
+    // successful probe proves the WHOLE chain resolves.
+    //
+    // Pre-flight diagnosis: report WHERE the bridge, the sherpa DLL and
+    // onnxruntime.dll actually sit (EXE folder / sherpa subfolder /
+    // nowhere), because "DLL not found" alone hides the common case of
+    // onnxruntime.dll sitting in sherpa\ while sherpa-onnx-c-api.dll
+    // sits in the EXE folder (or vice versa) - Windows only resolves
+    // dependencies through ONE of those search paths per LoadLibrary call.
+    BridgeInExe := FileExists(IncludeTrailingPathDelimiter(ExtractFilePath(ParamStr(0))) + SHERPA_BRIDGE_DLL);
+    BridgeInSub := FileExists(IncludeTrailingPathDelimiter(ExtractFilePath(ParamStr(0))) + 'sherpa\' + SHERPA_BRIDGE_DLL);
+    SherpaInExe := FileExists(IncludeTrailingPathDelimiter(ExtractFilePath(ParamStr(0))) + SHERPA_LIB);
+    SherpaInSub := FileExists(IncludeTrailingPathDelimiter(ExtractFilePath(ParamStr(0))) + 'sherpa\' + SHERPA_LIB);
+    OnnxRtInExe := FileExists(IncludeTrailingPathDelimiter(ExtractFilePath(ParamStr(0))) + 'onnxruntime.dll');
+    OnnxRtInSub := FileExists(IncludeTrailingPathDelimiter(ExtractFilePath(ParamStr(0))) + 'sherpa\onnxruntime.dll');
     OldMode := SetErrorMode(SEM_FAILCRITICALERRORS);
     try
-      SetDllDirectoryW(PChar(IncludeTrailingPathDelimiter(
-        ExtractFilePath(ParamStr(0)) + 'sherpa')));
-      try
-        FModule := LoadLibraryA(SHERPA_LIB);
-      finally
-        SetDllDirectoryW(nil);
-      end;
+      SetDllDirectoryW(PChar(IncludeTrailingPathDelimiter(ExtractFilePath(ParamStr(0)) + 'sherpa')));
+      Probe := LoadLibraryA(SHERPA_BRIDGE_DLL);
     finally
       SetErrorMode(OldMode);
     end;
 
-    if FModule = 0 then
+    if Probe = 0 then
     begin
-      FModuleStatus := Format('"%s" not found (Win32 error %d). ' +
-        'Searched the EXE folder and the sherpa\ subfolder - place the ' +
-        'sherpa-onnx runtime DLL (and onnxruntime.dll) there. ' +
-        'Diagnosis: sherpa-onnx-c-api.dll %s, onnxruntime.dll %s.',
-        [SHERPA_LIB, GetLastError,
-         DllLocationText(SherpaInExe, SherpaInSub),
-         DllLocationText(OnnxRtInExe, OnnxRtInSub)]);
-      FModuleLoaded := True;
-      Exit;
-    end;
-
-    @_SherpaCreateOfflineTts := GetProcAddress(FModule, 'SherpaOnnxCreateOfflineTts');
-    @_SherpaDestroyOfflineTts := GetProcAddress(FModule, 'SherpaOnnxDestroyOfflineTts');
-    @_SherpaOfflineTtsSampleRate := GetProcAddress(FModule, 'SherpaOnnxOfflineTtsSampleRate');
-    @_SherpaOfflineTtsGenerate := GetProcAddress(FModule, 'SherpaOnnxOfflineTtsGenerate');
-    @_SherpaOfflineTtsGenerateWithConfig := GetProcAddress(FModule, 'SherpaOnnxOfflineTtsGenerateWithConfig');
-
-
-    // Export was renamed at some point - accept both names.
-    @_SherpaDestroyOfflineTtsAudio := GetProcAddress(FModule, 'SherpaOnnxDestroyOfflineTtsGeneratedAudio');
-    if @_SherpaDestroyOfflineTtsAudio = nil then
-    begin
-      @_SherpaDestroyOfflineTtsAudio := GetProcAddress(FModule, 'SherpaOnnxDestroyOfflineTtsAudio');
-      HasGeneratedAudioExport := @_SherpaDestroyOfflineTtsAudio <> nil;
-    end
-    else
-      HasGeneratedAudioExport := True;
-
-    if (@_SherpaCreateOfflineTts = nil) or (@_SherpaDestroyOfflineTts = nil) or
-       (@_SherpaOfflineTtsGenerate = nil) or (not HasGeneratedAudioExport) then
-    begin
-      FModuleStatus := Format('"%s" does not export the required offline ' +
-        'TTS functions - wrong or too old DLL.', [SHERPA_LIB]);
-      FreeLibrary(FModule);
+      FModuleStatus := Format('"%s" not found or not loadable (Win32 error %d). ' + 'Searched the EXE folder and the sherpa\ subfolder - place the ' + 'bridge DLL (plus sherpa-onnx-c-api.dll and onnxruntime.dll) there. ' + 'Diagnosis: %s %s, %s %s, %s %s.', [SHERPA_BRIDGE_DLL, GetLastError, SHERPA_BRIDGE_DLL, DllLocationText(BridgeInExe, BridgeInSub), SHERPA_LIB, DllLocationText(SherpaInExe, SherpaInSub), 'onnxruntime.dll', DllLocationText(OnnxRtInExe, OnnxRtInSub)]);
       FModule := 0;
       FModuleLoaded := True;
       Exit;
     end;
 
+    // Bridge found: keep it in the process so our DELAYED imports resolve
+    // against the very same module (LoadLibrary refcounting: the delayed
+    // loader's own LoadLibrary hits the already-loaded module). Do NOT
+    // FreeLibrary the probe - that would unload the DLL (and with it the
+    // sherpa-onnx chain) again and the delayed loader would re-search.
+    FModule := Probe;
     FModuleStatus := '';
-    { Optional version probe: SherpaOnnxGetVersionStr is exported since
-      sherpa-onnx ~v1.9.x. Older DLLs simply do not have it - the version
-      is then reported as "unknown" instead of failing the load. The
-      C-API struct layout the DLL expects is tied to its version, so
-      seeing "v1.10.x" vs "v1.9.y" in the log immediately explains
-      CreateOfflineTts struct-size mismatches. String stays DLL-owned. }
-    @_SherpaGetVersionStr := GetProcAddress(FModule, 'SherpaOnnxGetVersionStr');
-    if @_SherpaGetVersionStr <> nil then
-      FLibraryVersion := string(AnsiString(_SherpaGetVersionStr()))
-    else
-      FLibraryVersion := 'unknown (GetVersionStr not exported)';
+
+    { Version probe through our own delayed import - the bridge module is
+      loaded now, so SherpaBridge_Version resolves fine. The returned
+      string stays DLL-owned; copy it to a Delphi string immediately.
+      Any exception (never-initialized DLL entry etc.) -> 'unknown'. }
+    try
+      FLibraryVersion := string(AnsiString(SherpaBridge_Version()));
+    except
+      FLibraryVersion := 'unknown (version call failed)';
+    end;
     FModuleLoaded := True;
   finally
     LeaveCriticalSection(FModuleLock);
@@ -1018,6 +891,10 @@ end;
 
 function SherpaTtsLibraryVersion: string;
 begin
+  // EnsureModuleLoaded already probed the bridge and cached the version
+  // string (via SherpaBridge_Version, try..except-guarded there). The
+  // direct call would raise through the delayed import when no bridge is
+  // installed - so we only read the cached value here.
   TYutaniPiperTTS.EnsureModuleLoaded;
   Result := TYutaniPiperTTS.FLibraryVersion;
 end;
@@ -1026,8 +903,7 @@ end;
 {# Custom ma_data_source callbacks (called from the MiniAudio mixer thread)    #}
 {##############################################################################}
 
-function TtsDsRead(pDS: Pointer; pFramesOut: Pointer; frameCount: UInt64;
-  pFramesRead: PUInt64): Integer; cdecl;
+function TtsDsRead(pDS: Pointer; pFramesOut: Pointer; frameCount: UInt64; pFramesRead: PUInt64): Integer; cdecl;
 { Feeds samples from the ring buffer. IMPORTANT: never reports the end of the
   stream - missing frames are delivered as silence so the permanent voice
   sound keeps playing (miniaudio treats "0 frames read" as end-of-stream and
@@ -1086,9 +962,7 @@ begin
   Result := MA_NOT_IMPLEMENTED;
 end;
 
-function TtsDsGetDataFormat(pDS: Pointer; pFormat: PCardinal;
-  pChannels: PCardinal; pSampleRate: PCardinal; pChannelMap: Pointer;
-  channelMapCap: NativeUInt): Integer; cdecl;
+function TtsDsGetDataFormat(pDS: Pointer; pFormat: PCardinal; pChannels: PCardinal; pSampleRate: PCardinal; pChannelMap: Pointer; channelMapCap: NativeUInt): Integer; cdecl;
 var
   DS: PYutaniTtsDataSource;
   TTS: TYutaniPiperTTS;
@@ -1099,8 +973,8 @@ begin
     pFormat^ := MA_FORMAT_F32;
   if pChannels <> nil then
     pChannels^ := 1; // mono
-  if pSampleRate <> nil
-    then pSampleRate^ := Cardinal(TTS.FDataSourceSampleRate);
+  if pSampleRate <> nil then
+    pSampleRate^ := Cardinal(TTS.FDataSourceSampleRate);
   if (pChannelMap <> nil) and (channelMapCap > 0) then
     PCardinal(pChannelMap)^ := 1; // MA_CHANNEL_MONO
   Result := MA_SUCCESS;
@@ -1142,7 +1016,6 @@ constructor TYutaniPiperTTS.Create;
 begin
   inherited Create;
 
-  FTts := nil;
   FEngineKind := tekUninitialized;
   FEngine := nil;
   FSound := nil;
@@ -1227,10 +1100,17 @@ begin
     FSound := nil;
   end;
 
-  if FTts <> nil then
+  { Release the bridge TTS (frees the sherpa-onnx objects inside the FPC
+    DLL). try..except: with 'delayed' imports the call raises when the
+    bridge DLL was never loaded - setup fell back to SAPI in that case,
+    so there is simply nothing to shut down. }
+  if FEngineKind = tekSherpaPiper then
   begin
-    _SherpaDestroyOfflineTts(FTts);
-    FTts := nil;
+    try
+      SherpaBridge_Shutdown;
+    except
+      // bridge DLL never loaded (delayed import) - nothing to shut down
+    end;
   end;
 
   if FWakeup <> 0 then
@@ -1287,8 +1167,7 @@ begin
     FAmplitude := FAmplitude + (Target - FAmplitude) * RELEASE;
 end;
 
-procedure TYutaniPiperTTS.WorkerAppendSamples(const ASamples: PSingle;
-  ACount: Integer; ASampleRate: Integer);
+procedure TYutaniPiperTTS.WorkerAppendSamples(const ASamples: PSingle; ACount: Integer; ASampleRate: Integer);
 { Worker thread: appends generated samples to the ring buffer, growing it as
   needed. Ring positions are derived from the absolute counters
   (FTotalAppended / FTotalRead), so reader and writer stay consistent without
@@ -1303,8 +1182,7 @@ begin
 
   if ASampleRate <> FDataSourceSampleRate then
   begin
-    DoError(Format('TTS sample rate %d does not match data source rate %d - ' +
-      'call SetupPiperVoice before AttachEngine.', [ASampleRate, FDataSourceSampleRate]));
+    DoError(Format('TTS sample rate %d does not match data source rate %d - ' + 'call SetupPiperVoice before AttachEngine.', [ASampleRate, FDataSourceSampleRate]));
     Exit;
   end;
 
@@ -1410,25 +1288,31 @@ begin
   end;
 end;
 
-function TYutaniPiperTTS.SetupPiperVoice(const AModelPath, ATokensPath,
-  AEspeakDataDir: string; const ALexiconPath, ADictDir: string): Boolean;
+function TYutaniPiperTTS.SetupPiperVoice(const AModelPath, ATokensPath, AEspeakDataDir: string; const ALexiconPath, ADictDir: string): Boolean;
 var
-  Config: SherpaOnnxOfflineTtsConfig;
-  ModelBuf, LexiconBuf, TokensBuf, DataDirBuf, DictDirBuf,
-    RuleFstsBuf, ProviderBuf: AnsiString;
   SampleRate: Integer;
   Reason: string;
-  FwdModelPath, FwdTokensPath, FwdEspeakDataDir, FwdLexiconPath,
-    FwdDictDir: string;
+  ModelBuf, TokensBuf, DataDirBuf, LexiconBuf, DictDirBuf: AnsiString;
+  OldDir: string;
 
   { sherpa-onnx (onnxruntime file IO) prefers forward slashes: a plain
     'C:\models\voice.onnx' can fail deep inside the ORT loader and the
-    generate call then returns nil. One shared normalization; the
-    FileExists / DirectoryExists checks above keep the ORIGINAL Delphi
-    backslash paths. }
-  function Fwd(const S: string): string;
+    generate call then fails. One shared normalization; the FileExists /
+    DirectoryExists checks above keep the ORIGINAL Delphi backslash
+    paths. The bridge expects UTF-8. }
+
+  function FwdUtf8(const S: string; out Buffer: AnsiString): PAnsiChar;
   begin
-    Result := StringReplace(S, '\', '/', [rfReplaceAll]);
+    if S = '' then
+    begin
+      Buffer := '';
+      Result := nil; // clean NULL for the C API
+    end
+    else
+    begin
+      Buffer := AnsiString(UTF8Encode(StringReplace(S, '\', '/', [rfReplaceAll])));
+      Result := PAnsiChar(Buffer);
+    end;
   end;
 
 begin
@@ -1436,8 +1320,7 @@ begin
 
   if FEngineKind <> tekUninitialized then
   begin
-    DoError('SetupPiperVoice called twice - create a new TYutaniPiperTTS ' +
-      'instance to change the voice.');
+    DoError('SetupPiperVoice called twice - create a new TYutaniPiperTTS ' + 'instance to change the voice.');
     Exit;
   end;
 
@@ -1448,7 +1331,12 @@ begin
   FLexiconPath := ALexiconPath;
   FDictDir := ADictDir;
 
-  // --- can we use sherpa-onnx at all? ---
+  // --- can we use the bridge at all? ---
+  // Registers the 'sherpa\' subfolder in the DLL search path and probes
+  // whether sherpa_tts_bridge.dll (plus its sherpa-onnx dependency chain)
+  // is loadable. Our bridge imports are DELAYED, so the EXE started fine
+  // either way - this check decides piper vs. SAPI BEFORE the first
+  // delayed call raises.
   EnsureModuleLoaded;
   if FModule = 0 then
   begin
@@ -1462,8 +1350,7 @@ begin
   if (not FileExists(AModelPath)) or (not FileExists(ATokensPath)) then
   begin
     FEngineKind := tekSapi;
-    Reason := Format('Piper model file not found: %s / %s',
-      [AModelPath, ATokensPath]);
+    Reason := Format('Piper model file not found: %s / %s', [AModelPath, ATokensPath]);
     DoFallback(Reason);
     Exit;
   end;
@@ -1482,69 +1369,46 @@ begin
     Exit;
   end;
 
-  // --- build the config (zero everything first!) ---
-  // Path conversion happens HERE, right before the C API sees the strings.
-  FwdModelPath := Fwd(AModelPath);
-  FwdTokensPath := Fwd(ATokensPath);
-  FwdEspeakDataDir := Fwd(AEspeakDataDir);
-  FwdLexiconPath := Fwd(ALexiconPath);
-  FwdDictDir := Fwd(ADictDir);
-  FillChar(Config, SizeOf(Config), 0);
-  Config.model.vits.model := ToAnsiBuffer(FwdModelPath, ModelBuf);
-  if FwdLexiconPath <> '' then
-    Config.model.vits.lexicon := ToAnsiBuffer(FwdLexiconPath, LexiconBuf)
-  else
-    Config.model.vits.lexicon := PAnsiChar('');
-  Config.model.vits.tokens := ToAnsiBuffer(FwdTokensPath, TokensBuf);
-  if FwdEspeakDataDir <> '' then
-    Config.model.vits.data_dir := ToAnsiBuffer(FwdEspeakDataDir, DataDirBuf)
-  else
-    Config.model.vits.data_dir := PAnsiChar('');
-  if FwdDictDir <> '' then
-    Config.model.vits.dict_dir := ToAnsiBuffer(FwdDictDir, DictDirBuf)
-  else
-    Config.model.vits.dict_dir := PAnsiChar('');
-  Config.model.vits.noise_scale := FNoiseScale;
-  Config.model.vits.noise_scale_w := FNoiseScaleW;
-  Config.model.vits.length_scale := FLengthScale;
-  Config.model.num_threads := 1;
-  Config.model.debug := FDebug;
-  ProviderBuf := 'cpu';
-  Config.model.provider := PAnsiChar(ProviderBuf);
-  if FRuleFsts <> '' then
-    Config.rule_fsts := ToAnsiBuffer(FRuleFsts, RuleFstsBuf)
-  else
-    Config.rule_fsts := PAnsiChar('');
-  Config.rule_fars := PAnsiChar('');
-  Config.max_num_sentences := FMaxNumSentences;
-  Config.silence_scale := FSilenceScale;
-
-  var OldDir := GetCurrentDir;
+  // --- init the TTS inside the bridge ---
+  // SherpaBridge_Init builds the sherpa-onnx config internally and returns
+  // the model sample rate (> 0) on success. Any exception here (missing
+  // DLL - delayed import -, model error, onnxruntime mismatch) lands in
+  // the SAPI fallback - never crash the avatar. The bridge does its own
+  // file IO relative to the current directory, so we switch to the model
+  // folder around the call like before.
+  OldDir := GetCurrentDir;
   SetCurrentDir(ExtractFileDir(AModelPath));
   try
-    FTts := _SherpaCreateOfflineTts(@Config);
+    try
+      SampleRate := SherpaBridge_Init(
+        FwdUtf8(AModelPath, ModelBuf),
+        FwdUtf8(ATokensPath, TokensBuf),
+        FwdUtf8(AEspeakDataDir, DataDirBuf),
+        FwdUtf8(ALexiconPath, LexiconBuf),
+        FwdUtf8(ADictDir, DictDirBuf),
+        FNoiseScale, FNoiseScaleW, FLengthScale, FSilenceScale,
+        FNumThreads, FMaxNumSentences, Ord(FDebug <> 0));
+    except
+      on E: Exception do
+      begin
+        SampleRate := 0;
+        Reason := 'SherpaBridge_Init raised (' + E.Message + ') - check the bridge DLL and the sherpa\ runtime DLLs.';
+      end;
+    end;
   finally
     SetCurrentDir(OldDir);
   end;
 
-
-  if FTts = nil then
+  if SampleRate <= 0 then
   begin
+    if Reason = '' then
+      Reason := 'SherpaBridge_Init failed (returned <= 0) - check the model files / onnxruntime DLL versions.';
     FEngineKind := tekSapi;
-    Reason := 'SherpaOnnxCreateOfflineTts failed (check the model files / ' +
-      'onnxruntime DLL versions).';
     DoFallback(Reason);
     Exit;
   end;
 
-  // output rate of the loaded model
-  SampleRate := 22050;
-  if @_SherpaOfflineTtsSampleRate <> nil then
-    SampleRate := _SherpaOfflineTtsSampleRate(FTts);
-  if SampleRate <= 0 then
-    SampleRate := 22050;
   FDataSourceSampleRate := SampleRate;
-
   FEngineKind := tekSherpaPiper;
   Result := True;
 end;
@@ -1577,8 +1441,7 @@ begin
   GetMem(FSound, SoundSize);
   FillChar(FSound^, SoundSize, 0);
 
-  HR := ma_sound_init_from_data_source(FEngine, @FDataSource,
-    MA_SOUND_FLAG_NONE, nil { default group }, FSound);
+  HR := ma_sound_init_from_data_source(FEngine, @FDataSource, MA_SOUND_FLAG_NONE, nil { default group }, FSound);
   if HR <> MA_SUCCESS then
   begin
     DoError(Format('ma_sound_init_from_data_source failed: %d', [HR]));
@@ -1643,3 +1506,4 @@ begin
 end;
 
 end.
+
