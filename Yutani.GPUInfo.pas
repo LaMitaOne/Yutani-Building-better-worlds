@@ -1,17 +1,20 @@
 {*******************************************************************************
-  Yutani.GPUInfo v1.0 — Universal Hardware-Based GPU Capability & Speed Detector
+  Yutani.GPUInfo v1.1 — Universal Hardware-Based GPU Capability & Speed Detector
 ********************************************************************************
-  Detects actual GPU hardware capabilities, dedicated vs. shared VRAM, and
-  real compute shader throughput without relying on fragile GPU name lists.
+  Detects actual GPU hardware capabilities, dedicated vs. shared VRAM, real
+  compute shader throughput, and Vulkan API support without relying on fragile
+  GPU name lists.
 
   Works across all Windows WDDM and OpenGL 4.3+ GPUs (NVIDIA, AMD, Intel HD/Iris/
-  Arc, Moore Threads, Zhaoxin, virtualized / cloud / server GPUs) via a 3-step
+  Arc, Moore Threads, Zhaoxin, virtualized / cloud / server GPUs) via a 4-step
   detection pipeline:
     1. DXGI Adapter Query (dxgi.dll): Reads true DedicatedVideoMemory and
        SharedSystemMemory across every Windows WDDM driver.
-    2. OpenGL Vendor Extensions (NVX_gpu_memory_info / ATI_meminfo): Fallback
+    2. Vulkan API Query (vulkan-1.dll): Dynamically loads Vulkan and reads
+       instance/physical device properties (version + device name).
+    3. OpenGL Vendor Extensions (NVX_gpu_memory_info / ATI_meminfo): Fallback
        and live free-VRAM detection for non-DXGI environments (Wine / Proton).
-    3. Live Compute Micro-Benchmark (~10-15 ms): Dispatches a lightweight
+    4. Live Compute Micro-Benchmark (~10-15 ms): Dispatches a lightweight
        262K-element SSBO compute workload (with glFinish timing) to measure
        real GPU memory bandwidth and ALU throughput in milliseconds.
 
@@ -46,6 +49,14 @@ type
     HasSSBO: Boolean;
     HasImageLoadStore: Boolean;
     HasBindlessTextures: Boolean;
+
+    // Vulkan API support (dynamically loaded from vulkan-1.dll)
+    HasVulkan: Boolean;
+    VulkanVersionMajor: Integer;
+    VulkanVersionMinor: Integer;
+    VulkanVersionPatch: Integer;
+    VulkanVersionStr: string;
+    VulkanDeviceName: string;
 
     // Hardware resource limits
     MaxComputeWorkGroupsX: Integer;
@@ -120,6 +131,11 @@ const
   // DXGI constants for WDDM adapter enumeration
   DXGI_ADAPTER_FLAG_SOFTWARE = 2;
   IID_IDXGIFactory1: TGUID = '{770aae78-f26f-4dba-a829-253c83d1b387}';
+
+  // Vulkan constants
+  VK_STRUCTURE_TYPE_APPLICATION_INFO = 1;
+  VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO = 2;
+  VK_SUCCESS = 0;
 
 type
   DXGI_ADAPTER_DESC1 = record
@@ -215,6 +231,44 @@ type
 
   PFNGLBINDBUFFERBASEPROC = procedure(target: Cardinal; index: Cardinal; buffer: Cardinal); stdcall;
 
+  // Vulkan C-ABI structs (full-size, never truncated)
+  TVkApplicationInfo = record
+    sType: Int32;
+    pNext: Pointer;
+    pApplicationName: PAnsiChar;
+    applicationVersion: UInt32;
+    pEngineName: PAnsiChar;
+    engineVersion: UInt32;
+    apiVersion: UInt32;
+  end;
+
+  TVkInstanceCreateInfo = record
+    sType: Int32;
+    pNext: Pointer;
+    flags: UInt32;
+    pApplicationInfo: Pointer;
+    enabledLayerCount: UInt32;
+    ppEnabledLayerNames: Pointer;
+    enabledExtensionCount: UInt32;
+    ppEnabledExtensionNames: Pointer;
+  end;
+
+  TVkPhysicalDeviceProperties = record
+    apiVersion: UInt32;
+    driverVersion: UInt32;
+    vendorID: UInt32;
+    deviceID: UInt32;
+    deviceType: UInt32;
+    deviceName: array[0..255] of AnsiChar;
+    pipelineCacheUUID: array[0..15] of Byte;
+    RawPadding: array[0..1023] of Byte; // guard against trailing field overflow
+  end;
+
+  PFN_vkCreateInstance = function(const pCreateInfo: Pointer; const pAllocator: Pointer; out pInstance: Pointer): Int32; stdcall;
+  PFN_vkDestroyInstance = procedure(instance: Pointer; const pAllocator: Pointer); stdcall;
+  PFN_vkEnumeratePhysicalDevices = function(instance: Pointer; var pPhysicalDeviceCount: UInt32; pPhysicalDevices: Pointer): Int32; stdcall;
+  PFN_vkGetPhysicalDeviceProperties = procedure(physicalDevice: Pointer; out pProperties: TVkPhysicalDeviceProperties); stdcall;
+
 function wglGetProcAddress(name: PAnsiChar): Pointer; stdcall; external 'opengl32.dll';
 
 { Resolves an OpenGL entry point via wglGetProcAddress or opengl32.dll export }
@@ -254,8 +308,8 @@ begin
     end;
   end;
 end;
-{ Queries vendor-agnostic WDDM adapter memory via DXGI (works for NVIDIA, AMD, Intel, Arc, etc.) }
 
+{ Queries vendor-agnostic WDDM adapter memory via DXGI (works for NVIDIA, AMD, Intel, Arc, etc.) }
 procedure QueryDXGIMemory(var ACaps: TGPUCapabilities);
 var
   DXGILib: HMODULE;
@@ -320,8 +374,78 @@ begin
     FreeLibrary(DXGILib);
   end;
 end;
-{ Runs a lightweight ~10-15 ms compute shader micro-benchmark to measure real GPU throughput }
 
+{ Dynamically loads vulkan-1.dll and queries instance/physical device properties }
+procedure QueryVulkanSupport(var ACaps: TGPUCapabilities);
+var
+  Lib: HMODULE;
+  vkCreateInstance: PFN_vkCreateInstance;
+  vkDestroyInstance: PFN_vkDestroyInstance;
+  vkEnumeratePhysicalDevices: PFN_vkEnumeratePhysicalDevices;
+  vkGetPhysicalDeviceProperties: PFN_vkGetPhysicalDeviceProperties;
+  AppInfo: TVkApplicationInfo;
+  CreateInfo: TVkInstanceCreateInfo;
+  Instance: Pointer;
+  Res: Int32;
+  DevCount: UInt32;
+  DevHandles: array[0..7] of Pointer;
+  Props: TVkPhysicalDeviceProperties;
+begin
+  ACaps.HasVulkan := False;
+  ACaps.VulkanVersionStr := 'Not Supported';
+  ACaps.VulkanDeviceName := '';
+  Lib := LoadLibrary('vulkan-1.dll');
+  if Lib = 0 then
+    Exit;
+  try
+    vkCreateInstance := GetProcAddress(Lib, 'vkCreateInstance');
+    vkDestroyInstance := GetProcAddress(Lib, 'vkDestroyInstance');
+    vkEnumeratePhysicalDevices := GetProcAddress(Lib, 'vkEnumeratePhysicalDevices');
+    vkGetPhysicalDeviceProperties := GetProcAddress(Lib, 'vkGetPhysicalDeviceProperties');
+    if not Assigned(vkCreateInstance) or not Assigned(vkDestroyInstance) or
+       not Assigned(vkEnumeratePhysicalDevices) or not Assigned(vkGetPhysicalDeviceProperties) then
+      Exit;
+
+    FillChar(AppInfo, SizeOf(AppInfo), 0);
+    AppInfo.sType := VK_STRUCTURE_TYPE_APPLICATION_INFO;
+    AppInfo.pApplicationName := 'Yutani.GPUInfo';
+    AppInfo.applicationVersion := 1;
+    AppInfo.pEngineName := 'Yutani';
+    AppInfo.engineVersion := 1;
+    AppInfo.apiVersion := (1 shl 22) or (1 shl 12); // request Vulkan 1.1
+
+    FillChar(CreateInfo, SizeOf(CreateInfo), 0);
+    CreateInfo.sType := VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
+    CreateInfo.pApplicationInfo := @AppInfo;
+
+    Instance := nil;
+    Res := vkCreateInstance(@CreateInfo, nil, Instance);
+    if (Res <> VK_SUCCESS) or (Instance = nil) then
+      Exit;
+    try
+      DevCount := 8;
+      FillChar(DevHandles, SizeOf(DevHandles), 0);
+      Res := vkEnumeratePhysicalDevices(Instance, DevCount, @DevHandles[0]);
+      if (Res <> VK_SUCCESS) or (DevCount = 0) then
+        Exit;
+      FillChar(Props, SizeOf(Props), 0);
+      vkGetPhysicalDeviceProperties(DevHandles[0], Props);
+      ACaps.HasVulkan := True;
+      ACaps.VulkanVersionMajor := (Props.apiVersion shr 22) and $7F;
+      ACaps.VulkanVersionMinor := (Props.apiVersion shr 12) and $3FF;
+      ACaps.VulkanVersionPatch := Props.apiVersion and $FFF;
+      ACaps.VulkanVersionStr := Format('%d.%d.%d',
+        [ACaps.VulkanVersionMajor, ACaps.VulkanVersionMinor, ACaps.VulkanVersionPatch]);
+      ACaps.VulkanDeviceName := string(AnsiString(PAnsiChar(@Props.deviceName[0])));
+    finally
+      vkDestroyInstance(Instance, nil);
+    end;
+  finally
+    FreeLibrary(Lib);
+  end;
+end;
+
+{ Runs a lightweight ~10-15 ms compute shader micro-benchmark to measure real GPU throughput }
 procedure RunComputeMicroBenchmark(GLMod: HMODULE; var ACaps: TGPUCapabilities);
 const
   BENCH_SHADER: AnsiString = '#version 430'#10 + 'layout(local_size_x = 256) in;'#10 + 'layout(std430, binding = 0) buffer Buf { vec4 data[]; };'#10 + 'void main() {'#10 + '  uint i = gl_GlobalInvocationID.x;'#10 + '  vec4 v = data[i];'#10 + '  v.xy += sin(v.zw * 3.14159) * 0.01;'#10 + '  v.zw = cos(v.xy * 1.61803);'#10 + '  data[i] = v;'#10 + '}';
@@ -446,6 +570,8 @@ begin
   Result.TierName := 'Fallback (No Compute)';
 // Step 1: Vendor-agnostic WDDM video memory detection via DXGI
   QueryDXGIMemory(Result);
+// Step 1b: Vulkan API support (dynamic, no external deps)
+  QueryVulkanSupport(Result);
   GLMod := GetModuleHandle('opengl32.dll');
   if GLMod = 0 then
     GLMod := LoadLibrary('opengl32.dll');
@@ -605,6 +731,11 @@ begin
     SL.Add('ImageLoadStore:  ' + BoolToYesNo(ACaps.HasImageLoadStore));
     SL.Add('Bindless Tex:    ' + BoolToYesNo(ACaps.HasBindlessTextures));
     SL.Add('-----------------------------------');
+    SL.Add('Vulkan Support:  ' + BoolToYesNo(ACaps.HasVulkan));
+    SL.Add('Vulkan Version:  ' + ACaps.VulkanVersionStr);
+    if ACaps.HasVulkan then
+      SL.Add('Vulkan Device:   ' + ACaps.VulkanDeviceName);
+    SL.Add('-----------------------------------');
     SL.Add(Format('Dedicated VRAM:  %d MB (Dedicated Hardware: %s)', [ACaps.DedicatedVRAM_MB, BoolToYesNo(ACaps.HasDedicatedVRAM)]));
     if ACaps.SharedRAM_MB > 0 then
       SL.Add(Format('Shared Sys-RAM:  %d MB', [ACaps.SharedRAM_MB]));
@@ -634,4 +765,3 @@ begin
 end;
 
 end.
-
