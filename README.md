@@ -383,6 +383,7 @@ Yutani Universe Former https://github.com/LaMitaOne/Yutani.UniverseFormer
 Yutani GPU particle monster https://github.com/LaMitaOne/Yutani-GPU-Particles      
 SedaiAudio for Delphi https://github.com/LaMitaOne/SedaiAudio4Delphi     
 Yutani GPU Info https://github.com/LaMitaOne/Yutani-GPUInfo       
+OpenRGB4Delphi https://github.com/LaMitaOne/OpenRGB4Delphi       
        
 Get mpv2 dll: https://sourceforge.net/projects/mpv-player-windows/     
       
